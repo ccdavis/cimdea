@@ -1,13 +1,13 @@
 [package]
 name = "cimdea"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-duckdb = { version = "1.3.0", features = ["bundled","parquet"]}
-parquet = "55.1.0"
+duckdb = { version = "1.20001.0", default-features = false, features = ["bundled","parquet"]}
+parquet = "60.2.0"
 sql-builder="3.1"
 interner="*"
 compressed_string = "*"

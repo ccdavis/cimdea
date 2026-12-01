@@ -6,6 +6,60 @@ The library supports high-level  tabulation interfaces to IPUMS-like data and da
 
 The `abacus` binary creates cross-tabs from the command line, taking care of some complexities like joining multiple record types and allowing for bucketing continuous value variables, and applying record weights if available.
 
+## Building
+
+Cimdea uses the [`duckdb`](https://crates.io/crates/duckdb) crate with the `bundled` feature, so DuckDB is compiled from C++ source during the build. The crate encodes the DuckDB version in its minor version number (`duckdb = "1.20001.0"` is DuckDB 2.0.1). It requires Rust 1.88 or newer.
+
+Compiling DuckDB from source is slow and uses a lot of RAM. On a machine with limited RAM, build in release mode with `-j 1` and link with `lld`:
+
+```sh
+RUSTFLAGS="-C link-arg=-fuse-ld=lld" cargo build --release -j 1
+RUSTFLAGS="-C link-arg=-fuse-ld=lld" cargo test --release -j 1
+```
+
+A clean build takes about half an hour, mostly in `libduckdb-sys`. Keep `RUSTFLAGS` the same across `cargo build`, `cargo test`, and `cargo run`, or Cargo will recompile DuckDB.
+
+Keep the `parquet` crate (used to read Parquet metadata directly) on the same Arrow major version that `duckdb` depends on so Cargo only compiles one copy of Arrow.
+
+### DuckDB build features and runtime extensions
+
+DuckDB can fetch code over the network in two different ways: during the Cargo build, or at runtime when loading extensions.
+
+#### Build time (`download-lib`)
+
+`libduckdb-sys` ships the DuckDB C++ source (`duckdb.tar.gz`), so the `bundled` build does not download anything. However, the `duckdb` crate enables `libduckdb-sys/download-lib` by default, which pulls in `ureq` (with `rustls` and `ring`) as a build dependency to download a prebuilt `libduckdb` shared library. With `bundled` enabled that download code isn't used, so `Cargo.toml` disables default features:
+
+```toml
+duckdb = { version = "1.20001.0", default-features = false, features = ["bundled","parquet"]}
+```
+
+Keep `default-features = false` when upgrading `duckdb`. If `ureq` shows up in `Cargo.lock` again, run `cargo tree -e features -i libduckdb-sys` to see what brought `download-lib` back.
+
+#### Runtime (extension autoinstall and autoload)
+
+Regardless of Cargo features, bundled DuckDB compiles with `DUCKDB_EXTENSION_AUTOINSTALL_DEFAULT=1` and `DUCKDB_EXTENSION_AUTOLOAD_DEFAULT=1`. Only `parquet` and `core_functions` are compiled into cimdea. By default, if a query needs another extension (for example, `httpfs` for an `https://` or `s3://` path, or `json` for JSON functions), DuckDB downloads it from `http://extensions.duckdb.org` into `~/.duckdb/extensions/` and loads it.
+
+That default works fine for interactive use, but it causes trouble on shared servers or multi-user installs of `abacus`:
+
+* Queries that need an unbundled extension require outbound network access, so they will fail on offline machines.
+* Extensions are cached under `~/.duckdb/extensions/` for whichever user runs the process. Service accounts may not have a writable home directory, and different users get separate caches.
+* Dynamic extensions load native code into the process at runtime. DuckDB checks signatures by default (`allow_unsigned_extensions = false`, which shouldn't be disabled in deployed binaries), but community extensions are still third-party code.
+
+To avoid this, open DuckDB connections with `cimdea::tabulate::duckdb_connection()` instead of `Connection::open_in_memory()`. It sets:
+
+| Setting | Value | Effect |
+|---|---|---|
+| `autoinstall_known_extensions` | `false` | Disables automatic extension downloads |
+| `autoload_known_extensions` | `false` | Disables loading extensions from `~/.duckdb` |
+| `allow_community_extensions` | `false` | Disables third-party community extensions |
+| `lock_configuration` | `true` | Prevents SQL `SET` statements from changing these settings |
+
+Compiled-in extensions (`parquet`, `core_functions`) are registered at startup, so reading Parquet files still works as usual. Any query that needs another extension fails immediately with an error (for example, `"... requires the json extension ..."`) instead of trying to download it.
+
+If you need another extension, compile it in rather than relaxing these settings. `json` and `bundled-icu` are available as `duckdb` Cargo features alongside `bundled`; other extensions require `bundled-cmake`.
+
+Note that these settings do not block explicit `INSTALL` or `LOAD` SQL statements (cimdea never generates them). Blocking explicit `LOAD` requires `enable_external_access = false`, which also prevents reading local files unless `allowed_directories` is set to the data root.
+
 ## CIMDEA = Convenient IPUMS-like Microdata Extraction and Aggregation
 
 The main idea here is not to make a general data processing tool but instead take advantage of all the conventions in IPUMS datasets. These are demographic data at the individual level from surveys or censuses. By assuming IPUMS conventions and a bit of (optional) configuration we can provide a powerful, high-level, easy to use set of features.
