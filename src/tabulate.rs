@@ -15,7 +15,7 @@ use crate::request::DataRequest;
 use crate::request::InputType;
 use crate::request::RequestVariable;
 
-use duckdb::Connection;
+use duckdb::{Config, Connection};
 use serde::ser::Error;
 use serde::Serialize;
 
@@ -255,6 +255,25 @@ impl Tabulation {
     }
 }
 
+/// Open an in-memory DuckDB connection with automatic extension loading disabled.
+///
+/// By default, bundled DuckDB downloads missing extensions from `extensions.duckdb.org` into
+/// `~/.duckdb/extensions` on demand. On shared servers that causes home-directory permission
+/// problems and introduces a network dependency, so cimdea compiles Parquet support in via
+/// the `parquet` Cargo feature instead.
+///
+/// Compiled-in extensions (Parquet, core functions) still work because they are registered at
+/// startup. Queries that need another extension return an error; to add one, enable its `duckdb`
+/// Cargo feature. Configuration is locked so SQL statements cannot re-enable these settings.
+pub fn duckdb_connection() -> Result<Connection, MdError> {
+    let config = Config::default()
+        .with("autoinstall_known_extensions", "false")?
+        .enable_autoload_extension(false)?
+        .with("allow_community_extensions", "false")?
+        .with("lock_configuration", "true")?;
+    Ok(Connection::open_in_memory_with_flags(config)?)
+}
+
 /// Compute the result of a tabulation request.
 ///
 /// A single request can result in multiple tables. Normally there is one table per IPUMS dataset
@@ -275,7 +294,7 @@ where
 
     let mut tables: Vec<Table> = Vec::new();
     let sql_queries = tab_queries(ctx, rq, &InputType::Parquet, &DataPlatform::Duckdb)?;
-    let conn = Connection::open_in_memory()?;
+    let conn = duckdb_connection()?;
     for q in sql_queries {
         if DEBUG {
             println!("{}", &q);
@@ -340,6 +359,44 @@ mod test {
     use super::*;
     use crate::request::{AbacusRequest, SimpleRequest};
     use std::time::*;
+
+    #[test]
+    fn test_duckdb_connection_reads_parquet() {
+        let conn = duckdb_connection().expect("failed to open DuckDB connection");
+        let count: i64 = conn
+            .query_row(
+                "select count(*) from 'tests/data_root/parquet/us2015b/us2015b_usa.P.parquet'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("reading Parquet should work without extension loading");
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn test_duckdb_connection_does_not_autoload_extensions() {
+        // json_valid() requires the json extension, which isn't compiled in.
+        // With autoload/autoinstall disabled, this should error instead of downloading it.
+        let conn = duckdb_connection().expect("failed to open DuckDB connection");
+        let result = conn.query_row("select json_valid('{}')", [], |row| row.get::<_, bool>(0));
+        let err = result.expect_err("json extension should not be auto-installed or auto-loaded");
+        assert!(err.to_string().contains("json"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_duckdb_connection_settings_are_locked() {
+        let conn = duckdb_connection().expect("failed to open DuckDB connection");
+        for setting in [
+            "set autoinstall_known_extensions = true",
+            "set autoload_known_extensions = true",
+            "set allow_community_extensions = true",
+        ] {
+            assert!(
+                conn.execute_batch(setting).is_err(),
+                "'{setting}' should be rejected by lock_configuration"
+            );
+        }
+    }
 
     #[test]
     fn test_complex_tabulation() {
